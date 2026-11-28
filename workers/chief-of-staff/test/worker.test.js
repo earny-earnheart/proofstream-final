@@ -5,10 +5,15 @@ import { rowHash, sha256hex, verifyChain, appendEvent } from "../src/ledger.js";
 import { openItem, resolveItem } from "../src/ingest.js";
 import { rebuildQueue } from "../src/nightly.js";
 import { runDailySync } from "../src/sync.js";
-import { decideItem } from "../src/decide.js";
+import { decideApproval } from "../src/approvals.js";
 import { briefToItems, checkTarget, classifyOrg, cleanTitle, jiraToItems, parseBriefBlocks } from "../src/sources.js";
 import worker from "../src/index.js";
-import { PAGE } from "../src/page.js";
+import { PAGE } from "../src/dashboard.js";
+
+// Tier 3 decisions go through the live approvals module: the approver must be
+// the holder or alternate of the named role.
+const PRINCIPAL = { approver_role: "principal", approver_identity: "Terrell Washington" };
+const decide = (db, item_id, decision, extra = {}) => decideApproval(db, { item_id, decision, ...PRINCIPAL, ...extra });
 
 // Two real rows from production (seq 2 and 36). If the recovered hashing code
 // drifted from the deployed code by one byte, these would not reproduce.
@@ -231,42 +236,45 @@ test("a failed or missing source never closes anything", async () => {
   assert.equal(after, before);
 });
 
-test("approve / reject: Tier 3 only, bound to the opened payload, once", async () => {
+test("approve / reject: Tier 3 only, named approver, bound to the ledger, once", async () => {
   const db = await withPolicy();
   await openItem(db, ops({ item_id: "d:1", verdicts: [{ gate: "gate.ops.needs_decision", verdict: "yes" }] }));
   await openItem(db, ops({ item_id: "d:2", verdicts: [{ gate: "gate.ops.needs_decision", verdict: "yes" }] }));
   await openItem(db, ops({ item_id: "r:1" }));
 
-  await assert.rejects(decideItem(db, { item_id: "r:1", decision: "approve" }), (e) => e.status === 409);
-  await assert.rejects(decideItem(db, { item_id: "d:1", decision: "maybe" }), (e) => e.status === 422);
+  await assert.rejects(decide(db, "r:1", "approve"), (e) => e.status === 403, "below Tier 3 needs no approval");
+  await assert.rejects(decide(db, "d:1", "maybe"), (e) => e.status === 422);
+  await assert.rejects(decide(db, "d:1", "approve", { approver_identity: "Someone Else" }), (e) => e.status === 403,
+    "only the role holder or alternate can decide");
   await assert.rejects(resolveItem(db, { item_id: "d:1", state: "done", actor_identity: "bot" }), (e) => e.status === 403,
     "agents cannot close Tier 3 through ingest");
 
-  const a = await decideItem(db, { item_id: "d:1", decision: "approve", note: "go" });
+  const a = await decide(db, "d:1", "approve", { note: "go" });
   assert.equal(a.body.state, "done");
-  assert.equal(a.body.approver, "Terrell Washington");
   const appr = db.raw.prepare(`SELECT * FROM approvals WHERE item_id='d:1'`).get();
-  const opened = db.raw.prepare(`SELECT payload_sha256 FROM ledger WHERE subject_id='d:1' AND event_type='item_opened'`).get();
-  assert.equal(appr.payload_sha256, opened.payload_sha256);
+  const resolved = db.raw.prepare(`SELECT row_hash FROM ledger WHERE subject_id='d:1' AND event_type='item_resolved'`).get();
+  assert.equal(appr.payload_sha256, resolved.row_hash, "approval row is bound to the resolving ledger row");
+  assert.equal(appr.approver_identity, "Terrell Washington");
 
-  const again = await decideItem(db, { item_id: "d:1", decision: "reject" });
+  const again = await decide(db, "d:1", "reject");
   assert.equal(again.body.duplicate, true);
   assert.equal(again.body.state, "done", "a second click cannot flip the decision");
 
-  const r = await decideItem(db, { item_id: "d:2", decision: "reject", note: "not now" });
+  const r = await decide(db, "d:2", "reject", { note: "not now" });
   assert.equal(r.body.state, "rejected");
   assert.equal((await verifyChain(db)).ok, true);
   assert.deepEqual((await rebuildQueue(db)).repaired, []);
 });
 
-test("quarantined Tier 3 item can be rejected but not approved", async () => {
+test("quarantined Tier 3 item cannot be decided until released", async () => {
   const db = await withPolicy();
   await openItem(db, ops({ item_id: "q:1" }));
   db.raw.prepare(`INSERT INTO quarantine (q_id, domain, subject_type, subject_id, reason, entered_at)
                   VALUES ('q:q:1','ops','queue_item','q:1','hard stop','2026-11-03')`).run();
   db.raw.prepare(`UPDATE queue SET tier=3 WHERE item_id='q:1'`).run();
-  await assert.rejects(decideItem(db, { item_id: "q:1", decision: "approve" }), (e) => e.status === 403);
-  assert.equal((await decideItem(db, { item_id: "q:1", decision: "reject" })).body.state, "rejected");
+  await assert.rejects(decide(db, "q:1", "approve"), (e) => e.status === 403);
+  await assert.rejects(decide(db, "q:1", "reject"), (e) => e.status === 403);
+  assert.equal(db.raw.prepare(`SELECT state FROM queue WHERE item_id='q:1'`).get().state, "open");
 });
 
 // ---------- HTTP layer ----------
@@ -276,30 +284,47 @@ const jsonPost = (path, body, headers = {}) => req(path, {
   headers: { "content-type": "application/json", cookie: "cos_token=secret", ...headers },
 });
 
-test("HTTP: auth, write guards, decide and summary", async () => {
+test("HTTP: auth, write guards, approvals and summary", async () => {
   const db = await withPolicy();
   await openItem(db, ops({ item_id: "h:1", verdicts: [{ gate: "gate.ops.needs_decision", verdict: "yes" }] }));
+  await openItem(db, ops({ item_id: "h:2", ref_url: "https://example.com/h2" }));
   const e = { DB: db, DASH_TOKEN: "secret", INGEST_TOKEN: "ingest", HEALTH_TARGETS: "[]" };
+  const approve = { item_id: "h:1", decision: "approve", ...PRINCIPAL };
 
   assert.equal((await worker.fetch(req("/api/summary"), e)).status, 401);
   assert.equal((await worker.fetch(req("/api/summary", { headers: { cookie: "cos_token=wrong" } }), e)).status, 401);
 
-  const formPost = req("/api/decide", { method: "POST", body: "item_id=h:1", headers: { cookie: "cos_token=secret", "content-type": "application/x-www-form-urlencoded" } });
+  const formPost = req("/api/approvals", { method: "POST", body: "item_id=h:1", headers: { cookie: "cos_token=secret", "content-type": "application/x-www-form-urlencoded" } });
   assert.equal((await worker.fetch(formPost, e)).status, 415);
-  assert.equal((await worker.fetch(jsonPost("/api/decide", { item_id: "h:1", decision: "approve" }, { origin: "https://evil.test" }), e)).status, 403);
+  assert.equal((await worker.fetch(jsonPost("/api/approvals", approve, { origin: "https://evil.test" }), e)).status, 403);
+  for (const path of ["/api/tasks", "/api/briefing/regenerate", "/api/sync"]) {
+    const res = await worker.fetch(jsonPost(path, {}, { origin: "https://evil.test" }), e);
+    assert.equal(res.status, 403, `${path} refuses cross-origin writes`);
+  }
   // Ingest token cannot decide.
-  const viaIngest = req("/api/decide", { method: "POST", body: "{}", headers: { authorization: "Bearer ingest", "content-type": "application/json" } });
+  const viaIngest = req("/api/approvals", { method: "POST", body: "{}", headers: { authorization: "Bearer ingest", "content-type": "application/json" } });
   assert.equal((await worker.fetch(viaIngest, e)).status, 401);
   // No DASH_TOKEN configured: reads and writes fail closed.
-  assert.equal((await worker.fetch(jsonPost("/api/decide", { item_id: "h:1", decision: "approve" }), { ...e, DASH_TOKEN: undefined })).status, 503);
+  assert.equal((await worker.fetch(jsonPost("/api/approvals", approve), { ...e, DASH_TOKEN: undefined })).status, 503);
 
-  const ok = await worker.fetch(jsonPost("/api/decide", { item_id: "h:1", decision: "approve" }, { origin: "https://cos.test" }), e);
+  const ok = await worker.fetch(jsonPost("/api/approvals", approve, { origin: "https://cos.test" }), e);
   assert.equal(ok.status, 200);
   assert.equal((await ok.json()).state, "done");
 
   const s = await (await worker.fetch(req("/api/summary", { headers: { cookie: "cos_token=secret" } }), e)).json();
   assert.equal(s.counts.tier3, 0);
-  assert.ok(Array.isArray(s.history));
+  assert.ok(Array.isArray(s.sync_history));
+  assert.equal(s.latest_sync, null);
+  const h2 = s.queue.find((q) => q.item_id === "h:2");
+  assert.deepEqual({ org: h2.org, source: h2.source, ref_url: h2.ref_url, quarantined: h2.quarantined },
+    { org: "pantheon", source: "manual", ref_url: "https://example.com/h2", quarantined: false });
+  for (const key of ["approvals", "workflows", "agents", "tasks", "briefing"]) assert.ok(key in s, `summary keeps live ${key}`);
+
+  // Sync now records a source_sync run that the summary then reports.
+  const synced = await worker.fetch(jsonPost("/api/sync", {}, { origin: "https://cos.test" }), e);
+  assert.equal(synced.status, 200);
+  const s2 = await (await worker.fetch(req("/api/summary", { headers: { cookie: "cos_token=secret" } }), e)).json();
+  assert.equal(s2.latest_sync.trigger, "dashboard");
 
   const login = await worker.fetch(req("/?t=secret"), e);
   assert.equal(login.status, 302);
@@ -331,8 +356,8 @@ test("HTTP: unset DASH_TOKEN fails closed on dashboard data", async () => {
 
   // Writes stay refused and do not decide the item.
   await openItem(db, ops({ item_id: "h:unset", verdicts: [{ gate: "gate.ops.needs_decision", verdict: "yes" }] }));
-  const decide = await worker.fetch(jsonPost("/api/decide", { item_id: "h:unset", decision: "approve" }), open);
-  assert.equal(decide.status, 503);
+  const refused = await worker.fetch(jsonPost("/api/approvals", { item_id: "h:unset", decision: "approve", ...PRINCIPAL }), open);
+  assert.equal(refused.status, 503);
   assert.equal(db.raw.prepare(`SELECT state FROM queue WHERE item_id='h:unset'`).get().state, "open");
 
   // POST /api/events still uses INGEST_TOKEN, independent of DASH_TOKEN.
@@ -390,6 +415,67 @@ test("scheduled: sync cron runs the sync, nightly cron runs the nightly check", 
   await Promise.all(waits);
   const types = db.raw.prepare(`SELECT event_type FROM ledger ORDER BY seq`).all().map((r) => r.event_type);
   assert.deepEqual(types, ["genesis", "policy_changed", "source_sync", "nightly_check"]);
+});
+
+// ---------- live features kept by the merge ----------
+const ingestPost = (body) => req("/api/events", { method: "POST", headers: { authorization: "Bearer ingest" }, body: JSON.stringify(body) });
+
+test("chain_event ingest (pst-watcher): validated, ledgered, deduplicated", async () => {
+  const db = makeDb();
+  const e = { DB: db, INGEST_TOKEN: "ingest" };
+  const ev = {
+    action: "chain_event", chain_id: 8453,
+    contract: "0x" + "Ab".repeat(20), tx: "0x" + "CD".repeat(32), log_index: 3, block: 123456,
+    topics: ["0x" + "11".repeat(32)], data: "0x0102",
+  };
+  const r = await worker.fetch(ingestPost(ev), e);
+  assert.equal(r.status, 201);
+  const body = await r.json();
+  assert.equal(body.subject_id, `8453:0x${"cd".repeat(32)}:3`);
+  const row = db.raw.prepare(`SELECT event_type, actor_identity, payload_json FROM ledger WHERE subject_type='chain_log'`).get();
+  assert.equal(row.event_type, "chain_event");
+  assert.equal(row.actor_identity, "pst-watcher");
+  assert.equal(JSON.parse(row.payload_json).chain, "base");
+
+  const dup = await worker.fetch(ingestPost(ev), e);
+  assert.equal(dup.status, 200);
+  assert.equal((await dup.json()).duplicate, true);
+
+  for (const badField of [{ chain_id: 1 }, { contract: "0x12" }, { tx: "0xzz" }, { log_index: -1 }, { topics: Array(5).fill(ev.topics[0]) }, { data: "xyz" }]) {
+    const res = await worker.fetch(ingestPost({ ...ev, ...badField, log_index: badField.log_index ?? 9 }), e);
+    assert.equal(res.status, 422, JSON.stringify(badField));
+  }
+  assert.equal((await verifyChain(db)).ok, true);
+});
+
+test("agent tasks: dashboard creates, agent claims and completes with the ingest token", async () => {
+  const db = makeDb();
+  const e = { DB: db, DASH_TOKEN: "secret", INGEST_TOKEN: "ingest" };
+  const created = await worker.fetch(jsonPost("/api/tasks", { title: "Check the registry", actor_identity: "Terrell Washington" }, { origin: "https://cos.test" }), e);
+  assert.equal(created.status, 201, await created.clone().text());
+  const { task_id } = await created.json();
+
+  const agentReq = (path, init = {}) => req(path, { ...init, headers: { authorization: "Bearer ingest", "content-type": "application/json", ...(init.headers || {}) } });
+  assert.equal((await worker.fetch(req("/api/agent/tasks"), e)).status, 401, "agent routes need the ingest token");
+  const list = await (await worker.fetch(agentReq("/api/agent/tasks?agent_id=agent-1"), e)).json();
+  assert.ok(JSON.stringify(list).includes(task_id));
+
+  const claim = await worker.fetch(agentReq(`/api/agent/tasks/${task_id}/claim`, { method: "POST", body: JSON.stringify({ agent_id: "agent-1" }) }), e);
+  assert.equal(claim.status, 200, await claim.clone().text());
+  const done = await worker.fetch(agentReq(`/api/agent/tasks/${task_id}/complete`, { method: "POST", body: JSON.stringify({ agent_id: "agent-1", result: "ok" }) }), e);
+  assert.equal(done.status, 200, await done.clone().text());
+  assert.equal((await verifyChain(db)).ok, true);
+});
+
+test("typed events: heartbeat registers an agent, unknown type is refused", async () => {
+  const db = makeDb();
+  const e = { DB: db, DASH_TOKEN: "secret", INGEST_TOKEN: "ingest" };
+  const hb = await worker.fetch(ingestPost({ type: "heartbeat", agent_id: "agent-1", name: "Agent One", actor_identity: "agent-1" }), e);
+  assert.ok(hb.status < 300, await hb.clone().text());
+  const agents = await (await worker.fetch(req("/api/agents", { headers: { cookie: "cos_token=secret" } }), e)).json();
+  assert.ok(JSON.stringify(agents).includes("agent-1"));
+  const bad = await worker.fetch(ingestPost({ type: "nope" }), e);
+  assert.equal(bad.status, 422);
 });
 
 test("page script is valid JavaScript", () => {
