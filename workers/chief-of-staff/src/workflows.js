@@ -14,8 +14,11 @@ async function updateWorkflowStatus(db, body) {
   const policy = await policyMap(db);
   const domainHint = ["channel", "publishing", "supply"].includes(wf.operation) ? wf.operation : null;
   const spec = step ? resolveTaskSpec(policy, step, domainHint) : null;
-  if (spec && !spec.ambiguous && status === "done") {
-    const tier = policy[`tier_map.${spec.domain}.${step}`]?.tier ?? 1;
+  if (spec && status === "done") {
+    // Fail closed when the step name exists in several domains: use the
+    // highest tier among them, so ambiguity cannot skip the approval gate.
+    const domains = spec.ambiguous ? spec.ambiguous : [spec.domain];
+    const tier = Math.max(...domains.map((d) => policy[`tier_map.${d}.${step}`]?.tier ?? 1));
     if (tier >= 3) {
       throw new HttpError(403, `step ${step} is tier ${tier} and needs a human approval before it can be marked done`, { tier });
     }

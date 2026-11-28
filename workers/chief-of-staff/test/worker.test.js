@@ -497,6 +497,22 @@ test("typed events: heartbeat registers an agent, unknown type is refused", asyn
   assert.equal(bad.status, 422);
 });
 
+test("workflow status: an ambiguous step cannot skip the Tier 3 gate", async () => {
+  const { updateWorkflowStatus } = await import("../src/workflows.js");
+  const db = makeDb();
+  const pol = (k, v) => db.raw.prepare(`INSERT INTO policy (policy_id, version, key, value_json, locked, effective_from, changed_by_identity, change_rationale)
+    VALUES (?, 1, ?, ?, 0, '2026-10-01', 't', 't')`).run(k, k, JSON.stringify(v));
+  pol("tier_map.channel.dup_step", { tier: 3 });
+  pol("tier_map.supply.dup_step", { tier: 1 });
+  db.raw.prepare(`INSERT INTO workflows (workflow_id, company, operation, name, owner_role, current_step, status, created_at, updated_at)
+    VALUES ('wf:1', 'Acme', 'misc', 'Test', 'operator', 'dup_step', 'active', '2026-11-01', '2026-11-01')`).run();
+  await assert.rejects(updateWorkflowStatus(db, { workflow_id: "wf:1", status: "done", actor_identity: "agent-1" }),
+    (e) => e.status === 403 && e.extra.tier === 3);
+  // Non-terminal updates on the same step still go through.
+  await updateWorkflowStatus(db, { workflow_id: "wf:1", status: "waiting", actor_identity: "agent-1" });
+  assert.equal(db.raw.prepare(`SELECT status FROM workflows WHERE workflow_id='wf:1'`).get().status, "waiting");
+});
+
 test("page script is valid JavaScript", () => {
   const m = PAGE.match(/<script>([\s\S]*)<\/script>/);
   assert.ok(m);
