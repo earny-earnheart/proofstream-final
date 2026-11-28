@@ -61,20 +61,17 @@ async function decideApproval(db, body) {
   const { item_id, decision } = body;
   if (typeof item_id !== "string" || !ID_RE.test(item_id)) bad("item_id required");
   if (decision !== "approve" && decision !== "reject") bad('decision must be "approve" or "reject"');
-  if (typeof body.approver_identity !== "string" || !body.approver_identity.trim()) bad("approver_identity required");
-  if (typeof body.approver_role !== "string" || !body.approver_role.trim()) bad("approver_role required");
-  const approver_identity = body.approver_identity.trim();
-  const approver_role = body.approver_role.trim();
   const note = body.note == null || body.note === "" ? null : String(body.note).slice(0, 1e3);
-  const role = await db.prepare(
-    `SELECT role_id, holder_identity, alternate_identity FROM roles
-      WHERE role_id = ? AND superseded_at IS NULL`
-  ).bind(approver_role).first();
-  if (!role) bad(`unknown approver_role ${approver_role}`);
-  const allowed = new Set([role.holder_identity, role.alternate_identity].filter(Boolean));
-  if (!allowed.has(approver_identity)) {
-    throw new HttpError(403, "approver_identity is not the holder or alternate for that role");
-  }
+  // The dashboard token is single-holder (the principal), so the approver is
+  // derived on the server from the roles table. approver_role and
+  // approver_identity in the request body are ignored: trusting them let any
+  // token holder claim another role and step around separation of duties.
+  const principal = await db.prepare(
+    `SELECT holder_identity FROM roles WHERE role_id = 'principal' AND superseded_at IS NULL`
+  ).first();
+  if (!principal?.holder_identity) throw new HttpError(500, "principal role has no current holder");
+  const approver_role = "principal";
+  const approver_identity = principal.holder_identity;
   const q = await db.prepare(`SELECT * FROM queue WHERE item_id = ?`).bind(item_id).first();
   if (!q) throw new HttpError(404, `no queue item ${item_id}`);
   if (!OPEN_STATES.includes(q.state)) {
@@ -105,8 +102,15 @@ async function decideApproval(db, body) {
   }
   const policy = await policyMap(db);
   const map = task_type ? policy[`tier_map.${q.domain}.${task_type}`] : null;
-  if (map?.sod === "not_channel_lead" && approver_role === "channel_lead") {
-    throw new HttpError(403, "separation of duties: channel_lead cannot approve this item");
+  if (map?.sod === "not_channel_lead") {
+    // Checked against the authenticated identity, not a request field.
+    const lead = await db.prepare(
+      `SELECT holder_identity, alternate_identity FROM roles
+        WHERE role_id = 'channel_lead' AND superseded_at IS NULL`
+    ).first();
+    if (lead && [lead.holder_identity, lead.alternate_identity].includes(approver_identity)) {
+      throw new HttpError(403, "separation of duties: channel_lead cannot approve this item");
+    }
   }
   const reversal = await db.prepare(
     `SELECT reversal_id, item_id, window_closes_at, state FROM reversals

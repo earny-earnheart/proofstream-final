@@ -244,8 +244,12 @@ test("approve / reject: Tier 3 only, named approver, bound to the ledger, once",
 
   await assert.rejects(decide(db, "r:1", "approve"), (e) => e.status === 403, "below Tier 3 needs no approval");
   await assert.rejects(decide(db, "d:1", "maybe"), (e) => e.status === 422);
-  await assert.rejects(decide(db, "d:1", "approve", { approver_identity: "Someone Else" }), (e) => e.status === 403,
-    "only the role holder or alternate can decide");
+  // Approver fields in the body are ignored: the server attributes the
+  // decision to the principal, so a token holder cannot claim another role.
+  await openItem(db, ops({ item_id: "d:3", verdicts: [{ gate: "gate.ops.needs_decision", verdict: "yes" }] }));
+  const spoof = await decide(db, "d:3", "approve", { approver_role: "channel_lead", approver_identity: "Arman" });
+  assert.equal(spoof.body.approver_identity, "Terrell Washington");
+  assert.equal(spoof.body.approver_role, "principal");
   await assert.rejects(resolveItem(db, { item_id: "d:1", state: "done", actor_identity: "bot" }), (e) => e.status === 403,
     "agents cannot close Tier 3 through ingest");
 
@@ -264,6 +268,19 @@ test("approve / reject: Tier 3 only, named approver, bound to the ledger, once",
   assert.equal(r.body.state, "rejected");
   assert.equal((await verifyChain(db)).ok, true);
   assert.deepEqual((await rebuildQueue(db)).repaired, []);
+});
+
+test("separation of duties is checked against the authenticated approver", async () => {
+  const db = await withPolicy();
+  db.raw.prepare(`INSERT INTO policy (policy_id, version, key, value_json, locked, effective_from, changed_by_identity, change_rationale)
+                  VALUES ('tier_map.channel.sod_task', 1, 'tier_map.channel.sod_task', '{"tier":3,"sod":"not_channel_lead"}', 0, '2026-10-01', 't', 't')`).run();
+  const open = (id) => openItem(db, { task: "sod_task", domain: "channel", title: "Pricing exception", item_id: id, ...AGENT });
+  await open("sod:1");
+  assert.equal((await decide(db, "sod:1", "approve")).body.state, "done", "principal is not the channel lead");
+  // If the principal also held channel_lead, the decision would be refused.
+  db.raw.prepare(`UPDATE roles SET holder_identity='Terrell Washington' WHERE role_id='channel_lead'`).run();
+  await open("sod:2");
+  await assert.rejects(decide(db, "sod:2", "approve"), (e) => e.status === 403 && /separation of duties/.test(e.message));
 });
 
 test("quarantined Tier 3 item cannot be decided until released", async () => {
@@ -410,7 +427,9 @@ test("scheduled: sync cron runs the sync, nightly cron runs the nightly check", 
   const waits = [];
   const ctx = { waitUntil: (p) => waits.push(p) };
   const e = { DB: db, HEALTH_TARGETS: "[]" };
+  // Run one after the other, as the crons do in production (07:00 and 14:30 UTC).
   await worker.scheduled({ cron: "30 14 * * *" }, e, ctx);
+  await Promise.all(waits);
   await worker.scheduled({ cron: "0 7 * * *" }, e, ctx);
   await Promise.all(waits);
   const types = db.raw.prepare(`SELECT event_type FROM ledger ORDER BY seq`).all().map((r) => r.event_type);
