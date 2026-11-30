@@ -385,9 +385,12 @@ test("scheduled: sync cron runs the sync, nightly cron runs the nightly check", 
   const waits = [];
   const ctx = { waitUntil: (p) => waits.push(p) };
   const e = { DB: db, HEALTH_TARGETS: "[]" };
+  // In production these crons fire hours apart; drain each job before starting
+  // the next so the ledger order below is deterministic.
   await worker.scheduled({ cron: "30 14 * * *" }, e, ctx);
+  await Promise.all(waits.splice(0));
   await worker.scheduled({ cron: "0 7 * * *" }, e, ctx);
-  await Promise.all(waits);
+  await Promise.all(waits.splice(0));
   const types = db.raw.prepare(`SELECT event_type FROM ledger ORDER BY seq`).all().map((r) => r.event_type);
   assert.deepEqual(types, ["genesis", "policy_changed", "source_sync", "nightly_check"]);
 });
