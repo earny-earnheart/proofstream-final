@@ -1,4 +1,5 @@
-# Chief of Staff dashboard Worker (Cloudflare account: Pantheon Enterprise).
+# Chief of Staff dashboard Worker (Cloudflare account: Websites-Workers,
+# 7914583bf80f67154ca9364681c0af85, where the D1 database lives).
 # Secrets are set with `npx wrangler secret put <NAME>`; never put them here:
 #   DASH_TOKEN      dashboard login (?t=<token> once, then a 30-day cookie)
 #   INGEST_TOKEN    bearer token for POST /api/events (agents, CI deploys)
@@ -6,8 +7,9 @@
 #   JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN   optional; Jira source is off until all three are set
 #   JIRA_JQL        optional override of the default JQL
 name = "chief-of-staff-dash"
+account_id = "7914583bf80f67154ca9364681c0af85"
 main = "src/index.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-10-01"
 workers_dev = true
 
 [triggers]
@@ -21,6 +23,8 @@ database_id = "6451b0f9-7cda-4b91-949c-5791c5120d98"
 migrations_dir = "migrations"
 
 [vars]
+# Carried over from the live deployment (2026-11-06).
+TZ_LABEL = "America/Chicago"
 # ☀️ Morning Brief data source (Notion, "Pantheon Consulting Group's Space").
 BRIEF_DATA_SOURCE_ID = "54be20db-5417-4b21-bb03-0be578e6730d"
 # Sites checked every sync. org must be proofstream | earnheart | pantheon.

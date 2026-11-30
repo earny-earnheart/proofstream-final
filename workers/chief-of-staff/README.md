@@ -1,12 +1,27 @@
 # Chief of Staff dashboard (`chief-of-staff-dash`)
 
-A single Cloudflare Worker + D1 database (Pantheon Enterprise account). It
-pulls the day's work from your sources every morning, shows what needs you, and
-records everything in an append-only, hash-chained ledger.
+A single Cloudflare Worker + D1 database (Websites-Workers account,
+`7914583bf80f67154ca9364681c0af85`; pinned in `wrangler.toml`). It pulls the
+day's work from your sources every morning, shows what needs you, runs the
+agent task queue and workflows, and records everything in an append-only,
+hash-chained ledger.
 
-The source was recovered from the live bundle on 2026-11-03 (it was not in any
-repo). `src/ledger.js` is byte-compatible with production: the test suite
-re-hashes two real production rows.
+Source history: the live code was never in a repo. On 2026-11-28 the 2026-11-06
+production bundle (agents, workflows, tasks, briefing, approvals, `chain_event`
+ingest for pst-watcher) was split back into `src/` modules (re-bundling them
+reproduces the deployed code), and the daily-ops sync from 2026-11-03 (Morning
+Brief, site health, Jira, `/api/sync`) was merged on top. `src/ledger.js` is
+byte-compatible with production: the test suite re-hashes two real production
+rows.
+
+## Endpoints
+
+| Path | Auth | What |
+|---|---|---|
+| `POST /api/events` | ingest token | `action: open/resolve/chain_event`, or typed `type: task/status/heartbeat/approval_request/workflow_step/error` |
+| `/api/agent/tasks…` | ingest token | agents list, claim, progress, complete, fail tasks |
+| `GET /api/summary, /api/verify, /api/policy, /api/briefing, /api/approvals, /api/workflows, /api/agents, /api/tasks` | dashboard token | dashboard reads |
+| `POST /api/approvals, /api/tasks, /api/briefing/regenerate, /api/sync` | dashboard token, JSON body, same origin | dashboard writes |
 
 ## What fills the dashboard
 
@@ -28,7 +43,7 @@ Tiers:
 - Every new item must have `org` ∈ `proofstream | earnheart | pantheon`, a `source` ∈ `morning_brief | jira | health | deploy | manual`, an https `ref_url` if any, and the gate verdicts its task type requires. Anything else is rejected with a 422 that names the problem.
 - Item ids are deterministic (`brief:<hash of title>`, `jira:<KEY>`, `health:<site>:<episode>`), so re-running a sync never duplicates.
 - A source closes items **only** after a successful read. A failed, missing or not-configured source closes nothing.
-- Tier 3 is never closed automatically, nor by an ingest token. Approve/Reject needs the dashboard token. Each decision writes an `approvals` row bound to the item's original payload hash, plus an `item_resolved` ledger event. A second click cannot flip it.
+- Tier 3 is never closed automatically, nor by an ingest token. Approve/Reject (`POST /api/approvals`) needs the dashboard token and the holder or alternate of the named role. Each decision writes an `item_resolved` ledger event plus an `approvals` row bound to that event's hash. A second click cannot flip it, and a quarantined item cannot be decided until it is released.
 - Policy for the new task types is added by the Worker itself, together with a `policy_changed` ledger event, as the genesis record requires.
 - Nightly (01:00 Chicago): verify the chain, then rebuild the queue from the ledger.
 
@@ -36,7 +51,7 @@ Tiers:
 
 ```bash
 cd workers/chief-of-staff
-npx wrangler@latest login                 # Pantheon Enterprise account
+npx wrangler@latest login                 # account with the Websites-Workers access
 npx wrangler@latest d1 migrations apply chief-of-staff --remote   # adds org/source/ref_url columns
 npx wrangler@latest deploy
 ```
