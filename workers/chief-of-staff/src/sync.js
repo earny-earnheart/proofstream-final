@@ -7,7 +7,8 @@
 // - Tier 3 items are never auto-closed; they wait for Approve/Reject.
 // - Item ids are deterministic, so re-running the sync is idempotent.
 import { appendEvent } from "./ledger.js";
-import { HttpError, openItem, resolveItem } from "./ingest.js";
+import { HttpError } from "./http.js";
+import { openItem, resolveItem } from "./ingest.js";
 import { ensureOpsPolicy, ORGS } from "./policy.js";
 import {
   briefToItems, checkTarget, chicagoDate, fetchBrief, fetchJira,
